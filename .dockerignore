@@ -1,0 +1,7 @@
+__pycache__
+*.pyc
+.env
+monitor.log
+chrome-extension/
+test_flow.py
+.git

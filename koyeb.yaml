@@ -1,0 +1,20 @@
+name: tweet-token-monitor
+type: WEB
+instance_type: free
+regions:
+  - was
+scaling:
+  min: 1
+  max: 1
+ports:
+  - port: 8000
+    protocol: http
+health_checks:
+  - port: 8000
+    protocol: http
+    path: /health
+env:
+  - key: ACCOUNTS
+    value: "cz_binance,heyibinance,elonmusk,binance"
+  - key: BSC_RPC_URL
+    value: "https://bsc-rpc.publicnode.com"

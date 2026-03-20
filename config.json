@@ -1,0 +1,10 @@
+{
+  "accounts": [
+    "cz_binance",
+    "heyibinance",
+    "elonmusk",
+    "binance"
+  ],
+  "ws_port": 8765,
+  "bsc_rpc_url": "https://bsc-rpc.publicnode.com"
+}
