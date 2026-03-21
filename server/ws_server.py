@@ -6,31 +6,29 @@ Includes an HTTP health-check endpoint for cloud PaaS (Koyeb/Render).
 """
 
 import asyncio
-import http
 import json
 import logging
 from typing import Any
 
 import websockets
+from websockets.datastructures import Headers
+from websockets.http11 import Response
 from websockets.server import ServerConnection
 
 logger = logging.getLogger(__name__)
 
 
-async def _health_check(path, request_headers):
+async def _health_check(connection, request):
     """Respond to HTTP health-check probes (GET /health or GET /).
 
-    Returns an HTTP response tuple for non-WebSocket requests,
-    or None to let the WebSocket handshake proceed normally.
+    Compatible with websockets >= 13 API: receives (connection, request),
+    returns Response or None.
     """
-    if path in ("/health", "/healthz", "/"):
-        # Only intercept plain HTTP GET (no Upgrade header)
-        upgrade = request_headers.get("Upgrade", "").lower()
+    if request.path in ("/health", "/healthz", "/"):
+        upgrade = request.headers.get("Upgrade", "").lower()
         if upgrade != "websocket":
-            return (
-                http.HTTPStatus.OK,
-                [("Content-Type", "text/plain")],
-                b"ok\n",
+            return Response(
+                200, "OK", Headers([("Content-Type", "text/plain")]), b"ok\n"
             )
     return None
 
