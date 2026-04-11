@@ -3,7 +3,7 @@ Flap.sh token scanner — monitors TokenCreated events from the Flap.sh
 portal contract on BSC and matches token social links against celebrity tweets.
 
 Token discovery: BSC RPC eth_getLogs (no API key needed)
-Metadata: IPFS gateways (social links: twitter, website, telegram)
+Metadata: IPFS gateways (social links: twitter, website)
 """
 
 import asyncio
@@ -37,11 +37,12 @@ IPFS_GATEWAYS = [
 ]
 
 # Constants
-SCAN_WINDOW_SECONDS = 180
+SCAN_WINDOW_SECONDS = 420
 SCAN_INTERVAL_SECONDS = 10
 MAX_DETAIL_CONCURRENCY = 5
-# Buffer blocks before tweet (~30s at 3s/block)
-BLOCK_BUFFER = 10
+# Buffer blocks before tweet (~3 minutes at 3s/block)
+BLOCK_BUFFER = 60
+TIME_TOLERANCE_SECONDS = 120
 # Max IPFS response size (64 KB)
 MAX_IPFS_BYTES = 64 * 1024
 
@@ -237,7 +238,6 @@ def is_match(
     urls_to_check = {
         "twitter": metadata.get("twitter", ""),
         "website": metadata.get("website", ""),
-        "telegram": metadata.get("telegram", ""),
     }
     for field, url in urls_to_check.items():
         if not url:
@@ -353,8 +353,9 @@ async def run_scan(
                 addr = decoded["token_address"].lower()
                 if addr in seen_addresses:
                     continue
-                # Only process tokens created after the tweet
-                if tweet_time_s and decoded["ts"] < tweet_time_s:
+                # Allow a small timing cushion so a delayed tweet event
+                # doesn't discard a legitimate matching launch.
+                if tweet_time_s and decoded["ts"] < tweet_time_s - TIME_TOLERANCE_SECONDS:
                     continue
                 new_tokens.append((addr, decoded))
 

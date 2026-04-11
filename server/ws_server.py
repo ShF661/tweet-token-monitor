@@ -8,6 +8,7 @@ Includes an HTTP health-check endpoint for cloud PaaS (Koyeb/Render).
 import asyncio
 import json
 import logging
+import re
 from typing import Any
 
 import websockets
@@ -16,6 +17,7 @@ from websockets.http11 import Response
 from websockets.server import ServerConnection
 
 logger = logging.getLogger(__name__)
+BSC_ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 
 
 async def _health_check(connection, request):
@@ -41,16 +43,24 @@ class WebSocketServer:
         port: int = 8765,
         on_add_account: Any = None,
         on_remove_account: Any = None,
+        on_add_wallet: Any = None,
+        on_remove_wallet: Any = None,
     ):
         self.port = port
         self.on_add_account = on_add_account
         self.on_remove_account = on_remove_account
+        self.on_add_wallet = on_add_wallet
+        self.on_remove_wallet = on_remove_wallet
         self._clients: set[ServerConnection] = set()
         self._accounts: list[str] = []
+        self._wallets: list[str] = []
         self._server = None
 
     def set_accounts(self, accounts: list[str]) -> None:
         self._accounts = list(accounts)
+
+    def set_wallets(self, wallets: list[dict]) -> None:
+        self._wallets = list(wallets)
 
     async def _handle_client(self, websocket: ServerConnection) -> None:
         self._clients.add(websocket)
@@ -96,12 +106,34 @@ class WebSocketServer:
                     await self.on_remove_account(handle)
                 await self._broadcast_status()
 
+        elif msg_type == "add_wallet":
+            address = data.get("address", "").strip().lower()
+            name = data.get("name", "").strip()
+            if not BSC_ADDRESS_RE.match(address):
+                logger.warning("Invalid wallet address: %s", address)
+                return
+            if not any(w["address"] == address for w in self._wallets):
+                self._wallets.append({"address": address, "name": name})
+                logger.info("Wallet added: %s (%s)", name, address)
+                if self.on_add_wallet:
+                    await self.on_add_wallet({"address": address, "name": name})
+                await self._broadcast_status()
+
+        elif msg_type == "remove_wallet":
+            address = data.get("address", "").strip().lower()
+            self._wallets = [w for w in self._wallets if w["address"] != address]
+            logger.info("Wallet removed: %s", address)
+            if self.on_remove_wallet:
+                await self.on_remove_wallet(address)
+            await self._broadcast_status()
+
     async def _send_status(self, websocket: ServerConnection) -> None:
         msg = {
             "type": "status",
             "data": {
                 "connected": True,
                 "monitoringAccounts": list(self._accounts),
+                "monitoringWallets": list(self._wallets),
             },
         }
         try:
@@ -125,6 +157,24 @@ class WebSocketServer:
                     "time": tweet.get("timestamp", 0),
                 },
                 "token": token_alert,
+            },
+        })
+        disconnected = []
+        for client in list(self._clients):
+            try:
+                await client.send(msg)
+            except websockets.ConnectionClosed:
+                disconnected.append(client)
+        for client in disconnected:
+            self._clients.discard(client)
+
+    async def push_smart_money_alert(self, wallet_info: dict, token_info: dict) -> None:
+        """Push a smart money alert to all connected clients."""
+        msg = json.dumps({
+            "type": "smart_money_alert",
+            "data": {
+                "wallet": wallet_info,
+                "token": token_info,
             },
         })
         disconnected = []

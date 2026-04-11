@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import time
+from datetime import datetime, timezone
 from typing import Callable, Coroutine, Any
 
 import aiohttp
@@ -21,6 +22,41 @@ REST_BASE = "https://data-api.hyperx.trade"
 
 _INITIAL_BACKOFF = 1
 _MAX_BACKOFF = 30
+
+
+def _parse_timestamp_ms(value: Any) -> int | None:
+    """Best-effort parse of HyperX tweet_time into epoch milliseconds."""
+    if value in (None, ""):
+        return None
+
+    if isinstance(value, (int, float)):
+        numeric = int(value)
+        return numeric if numeric > 1_000_000_000_000 else numeric * 1000
+
+    text = str(value).strip()
+    if not text:
+        return None
+
+    if text.isdigit():
+        numeric = int(text)
+        return numeric if numeric > 1_000_000_000_000 else numeric * 1000
+
+    try:
+        numeric = int(float(text))
+    except ValueError:
+        numeric = None
+
+    if numeric is not None:
+        return numeric if numeric > 1_000_000_000_000 else numeric * 1000
+
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return int(parsed.timestamp() * 1000)
 
 
 class HyperXMonitor:
@@ -61,12 +97,14 @@ class HyperXMonitor:
         if not tweet_id or not text or not username:
             return None
 
+        parsed_timestamp = _parse_timestamp_ms(tweet_time) or int(time.time() * 1000)
+
         return {
             "id": tweet_id,
             "text": text,
             "username": username,
             "url": f"https://x.com/{username}/status/{tweet_id}",
-            "timestamp": int(time.time() * 1000),
+            "timestamp": parsed_timestamp,
             "tweet_type": tweet_type,
         }
 

@@ -15,10 +15,12 @@ SEARCH_URL = "https://four.meme/meme-api/v1/public/token/search"
 DETAIL_URL = "https://four.meme/meme-api/v1/private/token/get/v2"
 
 # Constants
-SCAN_WINDOW_SECONDS = 180
+SCAN_WINDOW_SECONDS = 420
 SCAN_INTERVAL_SECONDS = 10
 FOURMEME_PAGE_SIZE = 100
+FOURMEME_PAGE_COUNT = 3
 MAX_DETAIL_CONCURRENCY = 5
+TIME_TOLERANCE_MS = 120_000
 
 
 def _extract_tweet_id(tweet_url: str) -> str:
@@ -47,10 +49,12 @@ def is_match(token_detail: dict, tweet_id: str, handles: list[str]) -> str | Non
     return None
 
 
-async def _fetch_new_tokens(session: aiohttp.ClientSession) -> list[dict]:
-    """Fetch newest tokens from Four.Meme search API."""
+async def _fetch_new_tokens(
+    session: aiohttp.ClientSession, page_index: int
+) -> list[dict]:
+    """Fetch newest tokens from one Four.Meme search results page."""
     payload = {
-        "pageIndex": 1,
+        "pageIndex": page_index,
         "pageSize": FOURMEME_PAGE_SIZE,
         "type": "NEW",
         "listType": "ADV",
@@ -63,12 +67,16 @@ async def _fetch_new_tokens(session: aiohttp.ClientSession) -> list[dict]:
             timeout=aiohttp.ClientTimeout(total=10),
         ) as resp:
             if resp.status != 200:
-                logger.warning("Four.Meme search API returned %d", resp.status)
+                logger.warning(
+                    "Four.Meme search API returned %d for page %d",
+                    resp.status,
+                    page_index,
+                )
                 return []
             data = await resp.json()
             return data.get("data", [])
     except Exception as e:
-        logger.error("Four.Meme search API error: %s", e)
+        logger.error("Four.Meme search API error on page %d: %s", page_index, e)
         return []
 
 
@@ -105,7 +113,7 @@ def _build_alert(detail: dict, match_field: str, tweet: dict) -> dict:
     return {
         "name": detail.get("name", ""),
         "symbol": detail.get("shortName", ""),
-        "address": detail.get("address", ""),
+        "address": detail.get("address", "").lower(),
         "price": price_info.get("price", "0"),
         "marketCap": price_info.get("marketCap", "0"),
         "holderCount": price_info.get("holderCount", 0),
@@ -123,7 +131,7 @@ async def run_scan(
     handles: list[str],
     on_alert: Callable[[dict], Coroutine[Any, Any, None]],
 ) -> None:
-    """Run a 3-minute scan window after a tweet is detected.
+    """Run a scan window after a tweet is detected.
 
     Args:
         tweet: Tweet data with keys: id, url, text, username, timestamp
@@ -144,16 +152,43 @@ async def run_scan(
 
     async with aiohttp.ClientSession() as session:
         for round_num in range(1, total_rounds + 1):
-            tokens = await _fetch_new_tokens(session)
+            pages = await asyncio.gather(
+                *[
+                    _fetch_new_tokens(session, page_index)
+                    for page_index in range(1, FOURMEME_PAGE_COUNT + 1)
+                ]
+            )
+
+            tokens = []
+            round_seen: set[str] = set()
+            for page_tokens in pages:
+                for token in page_tokens:
+                    addr = (
+                        token.get("tokenAddress", "")
+                        or token.get("address", "")
+                    ).lower()
+                    if not addr or addr in round_seen:
+                        continue
+                    round_seen.add(addr)
+                    tokens.append(token)
 
             # Filter: only tokens created after the tweet, and not yet seen
             new_tokens = []
             for t in tokens:
-                addr = t.get("tokenAddress", "")
+                addr = (t.get("tokenAddress", "") or t.get("address", "")).lower()
                 create_date = t.get("createDate", 0)
-                if addr and addr not in seen_addresses:
-                    if tweet_time and int(create_date) >= int(tweet_time):
-                        new_tokens.append(t)
+                if not addr or addr in seen_addresses:
+                    continue
+
+                try:
+                    create_date_ms = int(create_date)
+                except (TypeError, ValueError):
+                    continue
+
+                if tweet_time and create_date_ms < int(tweet_time) - TIME_TOLERANCE_MS:
+                    continue
+
+                new_tokens.append(t)
 
             if new_tokens:
                 # Fetch details concurrently with semaphore
@@ -163,7 +198,10 @@ async def run_scan(
                     async with sem:
                         return await _fetch_token_detail(session, address)
 
-                addresses = [t["tokenAddress"] for t in new_tokens]
+                addresses = [
+                    (t.get("tokenAddress", "") or t.get("address", "")).lower()
+                    for t in new_tokens
+                ]
                 details = await asyncio.gather(
                     *[fetch_with_sem(addr) for addr in addresses]
                 )

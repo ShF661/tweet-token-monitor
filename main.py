@@ -17,6 +17,7 @@ from dotenv import load_dotenv
 from monitor.hyperx_client import HyperXMonitor
 from scanner.fourmeme_scanner import run_scan as fourmeme_scan
 from scanner.flapsh_scanner import run_scan as flapsh_scan
+from scanner.smart_money_scanner import monitor_wallet
 from server.ws_server import WebSocketServer
 
 LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
@@ -39,11 +40,12 @@ def load_config() -> dict:
     if env_accounts:
         return {
             "accounts": [a.strip() for a in env_accounts.split(",") if a.strip()],
+            "wallets": [],
             "ws_port": 8765,
             "bsc_rpc_url": os.environ.get("BSC_RPC_URL", "https://bsc-rpc.publicnode.com"),
         }
     if not os.path.exists(CONFIG_PATH):
-        return {"accounts": [], "ws_port": 8765}
+        return {"accounts": [], "wallets": [], "ws_port": 8765}
     with open(CONFIG_PATH, "r", encoding="utf-8") as f:
         return json.load(f)
 
@@ -63,8 +65,10 @@ async def main() -> None:
 
     config = load_config()
     accounts = config.get("accounts", [])
+    wallets = config.get("wallets", [])
     # Cloud PaaS (Koyeb/Render) sets PORT env var; fall back to config
     ws_port = int(os.environ.get("PORT", config.get("ws_port", 8765)))
+    bsc_rpc_url = config.get("bsc_rpc_url", "https://bsc-rpc.publicnode.com")
 
     if not accounts:
         logger.warning("No accounts configured. Add via Chrome extension.")
@@ -72,9 +76,12 @@ async def main() -> None:
     # --- WebSocket server ---
     ws_server = WebSocketServer(port=ws_port)
     ws_server.set_accounts(accounts)
+    ws_server.set_wallets(wallets)
 
     # --- HyperX monitor ---
     monitor = None
+    wallet_tasks = {}
+    stop_event = asyncio.Event()
 
     async def on_tweet(tweet: dict) -> None:
         """Called when a new tweet is detected — starts token scans."""
@@ -84,8 +91,6 @@ async def main() -> None:
 
         async def on_alert(token_alert: dict) -> None:
             await ws_server.push_alert(tweet, token_alert)
-
-        bsc_rpc_url = config.get("bsc_rpc_url")
 
         # Run both scanners as independent tasks (one failing won't cancel the other)
         async def _safe_fourmeme():
@@ -119,8 +124,52 @@ async def main() -> None:
         if monitor:
             monitor.update_accounts(ws_server._accounts)
 
+    async def on_add_wallet(wallet: dict) -> None:
+        config["wallets"] = list(ws_server._wallets)
+        save_config(config)
+        # Start monitoring this wallet
+        task = asyncio.create_task(
+            monitor_wallet(
+                wallet["address"],
+                wallet["name"],
+                on_smart_money_buy,
+                stop_event,
+                bsc_rpc_url,
+            )
+        )
+        wallet_tasks[wallet["address"]] = task
+
+    async def on_remove_wallet(address: str) -> None:
+        config["wallets"] = list(ws_server._wallets)
+        save_config(config)
+        # Stop monitoring this wallet
+        if address in wallet_tasks:
+            wallet_tasks[address].cancel()
+            del wallet_tasks[address]
+
+    async def on_smart_money_buy(buy_data: dict) -> None:
+        """Called when smart money wallet buys a token."""
+        logger.info(
+            "Smart money buy: %s bought %s",
+            buy_data["walletName"],
+            buy_data["tokenAddress"],
+        )
+        await ws_server.push_smart_money_alert(
+            {
+                "address": buy_data["walletAddress"],
+                "name": buy_data["walletName"],
+            },
+            {
+                "address": buy_data["tokenAddress"],
+                "txHash": buy_data["txHash"],
+                "timestamp": buy_data["timestamp"],
+            },
+        )
+
     ws_server.on_add_account = on_add_account
     ws_server.on_remove_account = on_remove_account
+    ws_server.on_add_wallet = on_add_wallet
+    ws_server.on_remove_wallet = on_remove_wallet
 
     # Start WebSocket server
     await ws_server.start()
@@ -132,9 +181,22 @@ async def main() -> None:
     else:
         monitor_task = None
 
+    # Start wallet monitors
+    wallet_tasks = {}
+    for wallet in wallets:
+        task = asyncio.create_task(
+            monitor_wallet(
+                wallet["address"],
+                wallet["name"],
+                on_smart_money_buy,
+                stop_event,
+                bsc_rpc_url,
+            )
+        )
+        wallet_tasks[wallet["address"]] = task
+
     # Graceful shutdown
     loop = asyncio.get_running_loop()
-    stop_event = asyncio.Event()
 
     def shutdown():
         logger.info("Shutting down...")
